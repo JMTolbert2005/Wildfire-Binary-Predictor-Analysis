@@ -1,0 +1,593 @@
+---
+title: "STA 141A:  Predicting Wildfire Incidennce in the United States"
+author:  "By: Josiah Tolbert"
+date: "March 16, 2026"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(lubridate)
+library(dplyr)
+library(ggplot2)
+library(cluster)
+library(patchwork)
+library(maps)
+library(usmap)
+library(gtsummary)
+library(sf)
+library(randomForest)
+library(xgboost)
+library(pROC)
+library(kableExtra)
+
+wf <- read.csv("wildfires_sample_100k.csv")
+```
+
+---
+
+# Abstract
+
+Wildfires across the United States pose an extended threat to livestock, human infrastructure, and safety to the general population. Wildfires are often unknown large scale natural disasters that displace millions from their homes every year with little to no warning. 
+
+Being able to predict *when* and *where* these wildfires may breakout is imperative to thwarting this concerning wildfire outbreak issue. This project developed a **binary classification system** using notable wildfire outbreaks in historical U.S wildfire dataset sourced from **Kaggle**. By evaluating spatial and temporal data the predictor model was sought out to be able to predict when and where a wildfire may outbreak. 
+
+An **XGBoost model** was implemented against a baseline logistic regression model both using the predictors of latitude, longitude, and month of the fire outbreak. This resulted in a final out performance of the baseline model with the **XGboost netting a 0.83 AUC** compared to the **0.71 from the base model**. This XGboost model successfully confirmed the importance of geographic and temporal data in detecting upcoming fire outbreaks with a greater importance on geographic data.
+
+### Abstract: Key Insights
+
+* 100k Wildfire data sourced from *Kaggle*
+* Data cleaned and pre-processed to remove irrelevant columns
+* **Latitude and Longitude** used to create spatial grids for geographic data
+* Date column used to form **Discovery Month** Column for temporal data
+* Binary outcome column **'fireHappened'** created using amount of fire instances per **Cartesian point**
+* **XGboost** Model used to increase overall AUC to **0.83** from **0.71** baseline
+* Geographic **Longitude** and **Latitude** data revealed to be the strongest predictor
+
+---
+
+# 1. Data Preprocessing
+
+## 1.1: Handling edge cases, missing information, and selecting predictors
+
+```{R, echo = FALSE}
+showNA <- wf %>%
+  summarise(across(everything(), list(
+    count_na = ~sum(is.na(.)),
+    perc_na = ~mean(is.na(.)) * 100,
+    count_blank = ~sum(. == "" | . == " ", na.rm = TRUE),
+    perc_blank = ~mean(. == "" | . == " ", na.rm = TRUE) * 100,
+    count_zero = ~if(is.numeric(.)) sum(. == 0, na.rm = TRUE) else 0,
+    perc_zero =  ~if(is.numeric(.)) mean(. == 0, na.rm = TRUE) * 100 else 0
+  ))) %>%
+  pivot_longer(everything(),
+               names_to = c("Column", ".value"),
+               names_pattern = "(.*)_(count_.*|perc_.*)") %>%
+  filter(count_na > 0 | count_blank > 0 | count_zero > 0)
+
+knitr::kable(showNA, caption = "Problematic Data summary table",
+             col.names = c("Variable",
+                           "Missing Count",
+                           "Percent Missing",
+                           "Blank Count",
+                           "Percent Blank",
+                           "Zero Count",
+                           "Percent Zero")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  footnote(general = "Table 1: Summary of missing, blank, and zero values throughout dataset")
+```
+
+
+
+The thorough analysis began with a hearty summarize function and corresponding table (figure 1) pictured above. Of the 39 columns in the original dataset only 16 had Missing, blank, or unusual "0" responses - These can be located in figure 1 above under the "Variable" column.
+
+Within these 16 missing columns **'COMPLEX_NAME', 'MTBS_FIRE_NAME', and 'ICS_209_NAME'**, all featured over a **98.5%** missing data rate and would largely be unreliable for use in further analysis. With the 36 left there was a systematic approach to determining which columns could formally stay. 
+
+First any column that gave future information or post fire breakout had to be removed lest they be used as predictor later on in analysis and cause data leakage. These were as follows:
+
+* **'STAT_CAUSE_CODE'**
+* **'STAT_CAUSE_DESCR'**
+* **'CONT_DATE'**
+* **'CONT_DOY'**
+* **'CONT_TIME'**
+
+Regarding both of the Fire Size columns (**'FIRE_SIZE', 'FIRE_SIZE_CLASS'**) they were removed to inhibit multi co linearity down the line as 'FIRE_SIZE' was soon used to filter out the data set for purely large fires. multicolinearity affected many of the spatial data that was removed after the data to be used (latitude and longitude grid coordinates) were selected. Latitude and Longitude coordinates were selected as while state level was far too large with only 50 separate instances, county data was missing nearly 40% of its data. For this reason specific latitude and longitude data were used as the final spatial data.
+
+The removed spatial columns were as follows: 
+
+* **'OWNER_CODE'**
+* **'OWNER_DESCR'**
+* **'STATE'**
+* **'COUNTY'**
+* **'FIPS_CODE'**
+* **'FIPS_NAME'**
+* **'LATITTUDE'** 
+* **'LONGITUDE'** 
+
+Notably 'LATITUDE' and 'LONGITUDE' were only removed after the transition to proper spatial coordiantes detailed below. For multi-colinearity concerns the leftover temporal variables noted below were also removed after their transition to proper temporal data:
+
+* **'FIRE_YEAR'**
+* **'DISCOVERY_DATE'** 
+* **'DISCOVERY_DOY'** 
+* **'DISCOVERY_TIME'**
+
+ Finally the 100k wildfires sample dataset includes nearly 20 administrative identifiers that are either dated after a fire breaks outs (data leakage), or do not hold any predictive ability to fire outbreak change by nature of our predictor The removed administrative columns were  as follows: 
+ 
+ * **'OBJECTID'**
+ * **'FOD_ID'**
+ * **'FPA_ID'**
+ * **'SOURCE_SYSTEM_TYPE'**
+ * **'SOURCE_SYSTEM'**
+ * **'NWCG_REPORTING_AGENCY'** 
+ * **'NWCG_REPORTING_UNIT_ID'** 
+ * **'NWCG_REPORTING_UNIT_NAME'**
+ * **'SOURCE_REPORTING_UNIT'** 
+ * **'SOURCE_REPORTING_UNIT_NAME'**
+ * **'LOCAL_FIRE_REPORT_ID'** 
+ * **'LOCAL_INCIDENT_ID'**
+ * **'FIRE_CODE'** 
+ * **'FIRE_NAME'**
+ * **'ICS_209_INCIDENT_NUMBER'** 
+ * **'MTBS_ID'** 
+ * **'Shape'** 
+
+ 
+Finally to handled the complete edge cases remaining all possibly straggling Missing data amounts, blank, or extraneous zero amounts were removed with Figure 1 above showing no hint to any further complications.
+
+
+## 1.2: Filtering the dataset for large wildfires
+
+Regarding the massive class imbalance issue, a filtering of every fire that was smaller than **300 acres** in size was removed. The 300 acres benchmark is used as **300 acres is consistent with the United States Operational Fire Management for large wildfire in grass or bush fuel models**. This largely helped to handle any remaining fire cases that may not have been properly filtered out by the thorough removal demonstrated above. The output and before and after the wildfire is as follows.
+```{r, echo = FALSE, results = 'hide'}
+nrow(wf)
+
+wfclean <- wf %>%
+  distinct %>%
+  drop_na(LATITUDE, LONGITUDE, FIRE_YEAR, DISCOVERY_DOY) %>%
+  # Preemptive Created longitude latitude coord grids for next step
+  mutate(
+    
+    lat = round(LATITUDE *2)/2,
+    long = round(LONGITUDE*2)/2,
+    
+    #Properly format date to retrieve month
+    dateclean = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep="-"), format = "%Y-%j"),
+    DISCOVERY_MONTH = as.numeric(format(dateclean, "%m"))
+  )
+
+# Filter to 300
+wfg <- wfclean %>%
+  filter(FIRE_SIZE >= 300)
+
+
+nrow(wfg)
+```
+
+Prior to the filtering of smaller fires the dataset contained `r nrow(wf)` wildfires. After filter for fires strictly larger than **300 acres** the dataset dropped to `r nrow(wfg)` fires remaining. This presents itself as a massive drop in **97.29%** of all wildfires greatly reducing the odds of a class imbalance issue though still possible being a concern. `r nrow(wfg)` remaining fires is entirely possible as the scope of a 300 acre size fire is few and far between and is not a common occurrence. This confirms that many of those removed fires were simple sparks or short wild flames that were quickly stamped out and would lead to over fitting in the predictor model.
+
+## 1.3: Constructing space-time units, predictors, and the binary outcome.
+
+```{R, echo = FALSE, results = 'hide'}
+# Filter out only NA data as table reveals that it is largely not an issue but steps are taken just to be sure
+
+wfclean <- wf %>%
+  distinct %>%
+  drop_na(LATITUDE, LONGITUDE, FIRE_YEAR, DISCOVERY_DOY) %>%
+  # Create longitude latitude coord grids (Code Repeated for clarity)
+  mutate(
+    
+    lat = round(LATITUDE *2)/2,
+    long = round(LONGITUDE*2)/2,
+    
+    #Properly format date to retrieve month
+    dateclean = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep="-"), format = "%Y-%j"),
+    DISCOVERY_MONTH = as.numeric(format(dateclean, "%m"))
+  )
+
+# Filter to 300
+wfg <- wfclean %>%
+  filter(FIRE_SIZE >= 300)
+
+
+# Make the frame for the latitude and longitude
+spatialdf <- wfclean %>%
+  select(lat, long) %>%
+  distinct() # Stop repeat locations
+
+# Make the frame match with time
+temporaldf <- expand_grid(
+  FIRE_YEAR = min(wfclean$FIRE_YEAR):max(wfclean$FIRE_YEAR),
+  DISCOVERY_MONTH = 1:12
+)
+#Make the matrix
+spacetime <- cross_join(spatialdf, temporaldf)
+
+
+#Sum up all fire information to receive a total list of "did a fire happen?" for the binary
+firesum <- wfg %>%
+  group_by(lat, long, FIRE_YEAR, DISCOVERY_MONTH) %>%
+  summarise(fire_count = n(), .groups = "drop")
+
+# Merge the fire summary data into the spacetime matrix
+wfr <- spacetime %>%
+  left_join(firesum, by = c("lat", "long", "FIRE_YEAR", "DISCOVERY_MONTH")) %>%
+  mutate(
+    fireHappened = ifelse(is.na(fire_count), 0, 1),
+    fireHappened = as.factor(fireHappened)
+  )
+wfr <- wfr %>%
+  select(-fire_count)
+
+mswfr <- (nrow(wfr))
+print(head(wfr))
+
+```
+
+
+
+Creating the **spatial temporal** matrix required the creation of **two unique dataframes**. The first half was the spatial side with **longitude** and **latitude** multiplied by 2, rounded, and halved to groups all latitude and longitude in **0.5s** degree grid cells. 
+
+For the temporal half the max and min years (1992 - 2015) was calculated from the dataset and **'Discovery DOY'**  was used in conjunction with **'FIRE_YEAR'** and conversion to date formatting to properly retrieve the specific month out of the year. Using both created temporary dataframes the cross_join function was used to take the **Cartesian product** of the **3425** unique spatial grids derived from the latitude and longitude data, and 288 temporal data (12 months * 24 years) gave us the `r nrow(wfr)` total rows or instances of spatial x temporal data. 
+
+In this manner the main predictors were  formally constructed with discovery month being formed through the temporal analysis and construction  while **longitude** and **latitude** were formed by the spatial construction.
+
+
+```{r, echo = FALSE, results = 'hide'}
+totaldata <- nrow(wfr)
+nofire <- sum(wfr$fireHappened == 0) 
+yofire <- sum(wfr$fireHappened == 1) 
+
+nofirestat <- round((nofire/totaldata)*100 , digits = 3)
+firestat <-  round((yofire/totaldata)*100, digits = 3)
+
+paste("The percentage of fires in the dataset of roughly 984000 is", firestat, "percent")
+```
+
+To form the binary a temporary dataframe **'firesum'** was created to summarize a group by **latitude, longitude, fire_year, and discovery month** to summarize the amount of instances per the specific spatial temporal coordinates. after this it was passed through a simple if else, that any return **'fire_count'** values at NA would be marked as a 0 (fire did not happen) else it did have a fire count to be marked as 1 (did happen). This created our **binary check system** with the outcome percentage being `r firestat` percent.
+
+A small percentage at roughly **0.14%** may represent an issue with our data but upon further inspection this lies at roughly 1380 total notable fires mapped onto our **Cartesian coordinates** aligning with our filtered notable fire amount compared to the clean dataset. This means the future model will be able to **properly predict given justifiable information instead of always marking every coordinate as "yes" due to a false positive error**.
+
+## 1.4: Data Preprocessing Summary
+
+
+```{r, echo = FALSE}
+wfrt <- wfr %>%
+  select(fireHappened, DISCOVERY_MONTH, lat, long) %>%
+  tbl_summary(
+    by = fireHappened,
+    label = list(
+      DISCOVERY_MONTH ~ "Discovery Month",
+      lat ~ "Grid Latitude",
+      long ~ "Grid Longitude"
+    )
+  ) %>%
+  add_overall() %>%
+  modify_header(label = "**predictor Variable**") %>%
+  bold_labels()
+wfrt
+```
+Table 2 above focusing on the final pre-processed dataset focusing on only 3 predictor variables: **Discovery Month, Grid Latitude, and Grid Longitude.** The Summary chart reveals that temporal shift is marked largely in **July as the biggest ignition month**; this tracks with common weather patterns as July is the middle ground between heat and dryness the perfect conditions for a wildfire. 
+
+The expected class imbalance is once again prevalent here as there are only **1362** ignitions in the **986400**
+total possible coordinates. The positive 1 ignition dates also show a short IQR range ranging from **4.0-8.0** or **April to August** the sweet spot of spring to summer heat. On the flip-side the non ignitions are largely in **June** at the start of summer with the IQR range being a massive spread from **March to October**. This confirms a strong seasonal clustering effect in nature of wildfire outbreaks.
+
+The spatial shift is apparent as there is a strong westward trend in the United States aligning with the ignition prone nature of states like **California, Arizona, and Nevada** at a **-106 longitude and 38 latitude**.The other end of the spectrum shows a shift closer to the northeast at **-101 and 40** compared to the southwest nature found in the ignitions. While these trends show strong results and may help us to notice distinct **bi-modal clustering by location and season**, this data still require a strong visualization to be fully realized as it will be explored in exploratory data analysis.
+
+---
+
+
+# 2. Exploratory Data Analysis  
+
+
+## 2.1 United States Heatmap on spatial and temporal coordinates.
+
+The Implications of potential fires by location (**Latitude and longitude**) grid was created using the United states map data to view by grid. A **U.S heatmap** was created to see the total expanse of ignition count by location to visualize the southwest lean that was identified in section 1. Figure 1 below demonstrates these results.
+```{r, echo = FALSE}
+#US Map data mapped on ignition by Longitude and Latitude
+
+#Grab US State data
+
+fireMAP <- firesum %>%
+  group_by(lat, long) %>%
+  summarise(fire_countr = sum(fire_count), .groups = "drop")
+
+fireMAP <- fireMAP %>%
+  rename(lon = long)
+
+# Use USmap transform to properly initialize coordinates for USMAP data
+# Usmap library is used as it puts alaska and hawaii in the graph with the main 48.
+firemapUS <- usmap_transform(fireMAP)
+
+plot_usmap("states", color = "white", fill = "gray") +
+  geom_sf(data = firemapUS,
+             aes( size = fire_countr, color = fire_countr),
+             alpha = 0.6) +
+  scale_color_viridis_c(option = "inferno", direction = -1) +
+  labs(
+    title = "All Time Notable Wildfire Ignition (>= 300 acres) by spatial grid",
+    caption = "Figure 1: Spatial distribution of large United states wildfires",
+    color = "Total Fires",
+    size = "Total Fires"
+  ) +
+  theme(legend.position = "right",
+        plot.caption = element_text(face = "italic"))
+
+
+```
+*Figure 1* reveals that while our table by spatial grid was correct in indicating a general trend towards the southwest part of the united states, the actual United States map reveals that there is a stronger trend towards the west of the united states in general with huge outlier points in **eastern Oklahoma**, **southern Florida**, and **eastern Kentucky**. To achieve the clarity of the first map a special **USmap library** was used in tandem with geom_sf to alleviate the visual issues with the standard map dataset. The USmap library correctly places **Alaska and Hawaii** in frame for ease of viewing as opposed to the forced spreading out with Alaska and Hawaii in their geographically correct positions. In totality this graph confirms that the north east is the least active wildfire zone with the propensity of a large flame largely flowing a spread towards the south or west of the continental United states.Notable outliers reside in the dark red spots on the map such as **Florida, Kentucky, Oklahoma**, and **California**.
+
+## 2.2 Annual fire count temporal line graph
+```{r, echo = FALSE}
+#Graph ignition per year amt, 
+Yearlog <- wfg %>%
+  group_by(FIRE_YEAR) %>%
+  summarise(Annual_fire = n(), .groups = "drop")
+
+ggplot(data = Yearlog, aes(FIRE_YEAR, y = Annual_fire)) +
+  geom_line(color = "firebrick") +
+  geom_point(color = "black") +
+  labs(
+    title = "Line plot of total fires by year",
+    x = "Year",
+    y = "Amount of fires over 300 acres ",
+    caption = "Figure 2 - Line Graph of amount of fire by year"
+  ) +
+  theme_minimal() +
+  scale_x_continuous(breaks = seq(1992, 2015)) +
+  scale_y_continuous(breaks = c(10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120)) +
+  theme(
+    axis.text.x = element_text(angle =45, hjust = 1),
+    plot.caption = element_text(face = "italic"))
+
+  
+
+
+```
+Noted in *Figure 2* above, An additional graph regarding temporal year units was created to see if there was a large distance between fire years in the United States. The graph showed a **slight overall increase in amount of fire per years since 1992**. There were a few breakout years notably in **2007** and **2000** but it's apparent that there's a correlation to possible population increase and urbanization to wildfire incidents. A closer temporal looks at month in a strong box plot could showcase useful seasonal information.
+
+## 2.3 Boxplot detailing seasonal temporal data.
+
+```{R, echo = FALSE}
+#Graph ignition amount per discovery month (Boxplot)
+
+seasondata <- wfg %>%
+  group_by(FIRE_YEAR, DISCOVERY_MONTH) %>%
+  summarise(FireCOUNT = n(), .groups="drop") %>%
+  mutate(DISCOVERY_MONTH = factor(DISCOVERY_MONTH, levels = 1:12,
+                                  labels = c("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")))
+
+
+ggplot(data = seasondata, aes(x = DISCOVERY_MONTH, y= FireCOUNT, fill = DISCOVERY_MONTH)) +
+  geom_boxplot(alpha = 0.9, show.legend = FALSE) +
+  scale_fill_viridis_d(option = "turbo") +
+  labs(x = "Month of flame",
+       y = "Amount of Wildfires", 
+       title = "Boxplot graph of amount of fire per month",
+       caption = "Figure 3: Boxplot of Discovery Month on FireCOUNT") +
+  theme(legend.position = "none")
+
+```
+*Figure 3* Demonstrates the missing seasonal data that the yearly line graph was unable to show from the data. As the chart demonstrates the months in the center of the year appear to see an **increase in total amount of ignitions starting with a slight uptick in march**. This tick up bellows out to may before receiving a **massive jump in IQR range and mean  around 10 total wildfires in June**. This continue throughout July with a slightly **higher mean and spread found in August**, where an identical spread has a much higher mean at around 12 total flames. The report also shows that many of the months have **large outlier instances;** this is likely due to the breakout years as indicated in *figure 2*. These outliers are most notably present  the summer months (**Jun, Jul, Aug**) though still being prevalent in **Oct** and **Nov**. Due to the small nature of our dataset and the case for our binary predictor the outlier cases will remain as simple metrics that were likely swung by year not by **discovery month**.
+
+---
+
+# 3. Modeling
+
+## 3.1 Baseline Model
+
+The Baseline model was selected with the response variable as the binary "Fire_Happened" column defined in section 1 with the predictor variables being as follows: 'discovery_month' for month the wildfire broke out, 'lat' or Latitude for the latitude coordinate grid for location of flame, 'long' or longitude for the longitudinal coordinates of location of the large wildfire.  The model specifics are below:
+
+Baseline Model prediction fomula:
+$$
+p_i = P(\text{firehappened}_i=1|\text{Month}_i,\text{lat}_i,\text{long}_i)
+$$
+Formal Baseline Model:
+
+$$
+\log\left(\frac{p_i}{1-p_i}\right)=\beta_0+\beta_1(\text{month}_i)+\beta_2(\text{lat}_i)+\beta_3(\text{Long}_i)
+$$
+
+
+Data is first split properly into a **train and test split** predicated on **'FIRE_YEAR'** the train set is marked as fires prior to **2011** with test taking the flames after 2011. This led to a roughly **80/20** split which is typical for data analysis. The formal split with **780900** instances on the **'Train'** set and **205500** on **'Test'**. The 'Test' Set for 2011-2015 data will be the dataset that the models are predicted on. The base Model is predicated on the train set with the formal results detailed below confirming the importance of and prevalence of the summer months in relation to fire outbreaks. 
+
+```{R, echo = FALSE, results = 'hide'}
+
+
+
+wfr$DISCOVERY_MONTH <- as.factor(wfr$DISCOVERY_MONTH) #Convert discovery month to factor to ensure there isn't a discrepancy in mathematics
+
+#Create train and test split before models are formally ran to help smooth section 4
+
+train <- wfr %>%
+  filter(FIRE_YEAR <= 2010) #Older data likely around 80%
+
+
+
+test <- wfr %>%
+  filter(FIRE_YEAR > 2010) #Newer data to test models on roughly 20%
+  
+
+Base <- glm(fireHappened ~ DISCOVERY_MONTH + lat + long,
+            data = train,
+            family = "binomial")
+summary(Base)
+summary(Base)$coefficients
+```
+**Model State by Deviance Table**
+
+| Model State | Deviance|
+| :--- | :--- |
+| **Null Deviance (Intercept Only)** | *16181* |
+| **Residual Deviance (With Predictors)** | *15542* |
+
+*Table 3: Model state by Deviance*
+
+
+The difference in null vs residual deviance noted in *Table 3* above was roughly only a decrease in around **560**. This confirms that while the predictors are indeed helping the model the massive class imbalance requires a far stronger model with formal class imbalance training to reach our desired results. Additionally the strongest predictors with the smallest P values confirm our previous insights as the summer months **(Jun, Jul, Aug)** and **'Latitude'** and **'Longitude'** as the highly desirable results.
+
+## 3.2 Model of Choice
+
+```{r, echo=FALSE}
+# Ran into major issues with the random-trees with ram issues so pivoted to an extensive XGboost model
+
+#XGboost requires more innate preprocesing of data so specific actions occurred to put the data in matrix format.
+trainx <- model.matrix(fireHappened ~ DISCOVERY_MONTH + lat + long -1, data = train)
+trainy <- as.numeric(as.character(train$fireHappened))
+
+#XGboost has a built in imbalance counterweight so it is initialized here (nearly 1 million results with only 1300 flames)
+imabalance <- sum(trainy == 0)/ sum(trainy == 1)
+
+xgbmod <- xgboost(
+  data = trainx,
+  label = trainy,
+  max_depth = 6,
+  eta = 0.1,
+  nrounds = 500,
+  objective = "binary:logistic",
+  scale_pos_weight = imabalance,
+  verbose = 0
+)
+
+impmat <- xgb.importance(feature = colnames(trainx), model = xgbmod)
+
+xgb.ggplot.importance(impmat) +
+  labs(
+    title = "XGboost Model: Feature Importance graph",
+    caption = "Figure 4: Importance of spatial and temporal predictors"
+  ) +
+  theme(plot.caption = element_text(face = "italic"))
+
+```
+*Figure 4* showcases the variance importance plot. It's worth noting that in similar fashion to *Table 3*, The XGboost model highlights the summer months and **'Latitude'** and **'Longitude'** as the strongest predictors. However, **'Latitude'** and **'Longitude'** are far greater than the summer months which indicate that **geographic data is the strongest predictor** XGboost was selected as unlike Random Forest the smart path finding of the tree distribution did a far greater job of operating under a reasonable amount of ram in large quantities. XGboost is an advanced decision tree model that with advanced pre-processing and formatting helps to work around the major class imbalance. 
+  
+
+```{R, echo = FALSE}
+
+ggplot(xgbmod$evaluation_log, aes(x = iter, y = train_logloss)) +
+  geom_line(color = "purple", linewidth = 1) +
+  theme_minimal() +
+  labs(
+    title = "XGboost model training loss over iterations",
+    x = "Number of trees",
+    y = "Log Loss",
+    caption = "Figure 5: Diagnostic plot showing the reduction in training loss over time") +
+      theme(plot.caption = element_text(face = "italic"))
+  
+```
+
+Additionally the XGboost model seemingly circumvents the issue with **class imbalance** using the built in `scale_pos_weight` feature as it leads to a stronger model fitting by properly measuring the class imbalance. Early results seen in *Figure 5* show a general uptrend with a **Logloss** of **0.2133**. However a definitive "better" model will require predict training via AUC curve in the next section.
+
+---
+
+# 4. Model Fitting and Validation
+
+## 4.1 Prediciting on Baseline Model
+```{R, echo = FALSE, results = 'hide'}
+#Roc and Plot for base model
+basepreds <- predict(Base, newdata = test, type ="response")
+
+# Find the roc
+baseroc <- roc(response = test$fireHappened, predictor = basepreds)
+
+# FInd the AUC,
+baseauc <- auc(baseroc)
+```
+ After running the prediction on the test dataset the AUC output was of **0.74**. The baseline model therefore indicates that the model has a **74% probability** of correctly ranking a true wildfire instance higher than a non-fire instance, this successfully proves that spatial and temporal predictors perform significant better than random chance (0.50)
+
+## 4.2 Predicting on XGboost model
+
+```{R, echo = FALSE}
+# ROC For XGboost model
+#Copy paste to make trains
+testx <- model.matrix(fireHappened ~ DISCOVERY_MONTH + lat + long -1, data = test)
+
+testy <- as.numeric(as.character(test$fireHappened))
+
+#Make the predictors for predictors
+xgbpreds <- predict(xgbmod, newdata = testx)
+
+xgbroc <- roc(response = testy, predictor = xgbpreds)
+
+
+xgbauc <- auc(xgbroc)
+
+```
+After Prediction was ran on the test set the XGboost model saw a massive improvement moving up to **0.83 AUC**. This is a **0.09** increase over the baseline model as **XGboost** now has a **83% probability** of assigning a higher risk score to an instance of a fire. This confirms that the implementation of tree path finding with the robustness of XGboost. The built in 'scale_pos_weight' training helped to alleviate the over-correction found with the base model. The train/test split was predicated on year of the flame with all train data being marked as years **1992 to 2010** and the test data from **2011 to 2015**.
+
+# 4.3 Model AUC comparison
+
+```{r, echo = FALSE, warning = FALSE, message = FALSE}
+ggroc(list(baseline = baseroc, XGboost = xgbroc), size= 1) +
+  scale_color_manual(values = c("baseline" = "blue", "XGboost" = "firebrick")) +
+  theme_minimal() +
+  labs(
+    title = "Diagnostic Plot: Roc Curves (Baseline VS. XGboost",
+    caption = "Figure 6, diagnostic plot for AUC",
+    x ="Specificity",
+    y = "Sensitivity",
+    color = "Model"
+  ) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "gray")
+```
+*Figure 6* represents the sensitivity vs specificity in regards to the **XGboost** model compared to the baseline model. There is a clear increase in overall performance as noted by the red curve (XGboost) pulling **further from the top left corner than the blue curve (baseline)**. This confirms a stronger area under the curve and overall performance for the XGboost model crowning it as our **strongest model**. This performance is largely linked to the use of smarter tree path finding and the **fixing of class imbalance**. The high sensitivity (correctly identifying true wildfires) and specificity (Correct identifying non wildfires) we get the **large AUC score of 0.834*. This vindicates the model as being capable at accurately predicting wildfire incidence.
+
+
+
+```{r, echo = FALSE}
+xgb.ggplot.importance(impmat) +
+  labs(
+    title = "XGboost Model: Feature Importance graph",
+    caption = "Figure 4: Importance of spatial and temporal predictors"
+  ) +
+  theme(plot.caption = element_text(face = "italic"))
+```
+Figure 4 reproduced above demonstrates that **while the seasonal data is important** with occurrence in august having the strongest pull; **longitude and latitude data are far and away the strongest predictor**. Both Longitude and latitudinal data severely out weight the other month data and serve as the strongest indicator in wildfire outbreak status revealed by our XGboost model.
+
+---
+
+# 5. Summary
+
+## 5.1 Data preparation and filtering
+
+In summary, the goal to obtain a strong predictor model to determine wildfire occurrence across land and time was an astounding success. Before modeling there is preliminary Exploratory Data Analysis(EDA) that is necessary in tuning a dataset. To establish the binary outcome (yes/no) for the fire predicting model, the wildfires dataset was modified to filter out nearly **99% of the flames** as they were less than 300 total acres. With approximately **1380** wildfires. To gauge a stronger visual the Cartesian coordinates created out of **Latitude** and **Longitude** were mapped onto a map of the United States. This was done by extracting the date column and converting it to proper format to get the "Month" column. For spatial it was rounding every latitude and longitude by the nearly half point to get a more precise subset of **3425 unique spatial grid cells*.
+
+To ensure the model learned authentic patterns spatial coordinates were chosen over county information as much of the county specific information as missing as a preliminary search lead to nearly a 1/3 of all county data being missing or unusable. For similar reasons over 29 columns in total were removed from the data set to prevent, data leakage or our model having predictors that would "spoil" if a fire happened (i.e fire class). data overlap would also be an issue as to not have repeating multi-colinearity or cannibalizing predictors such as County or state information as we are already using latitude and longitudinal data.Finally otherwise irrelevant predictors such as fire_id, fire class, and incident name and number.
+
+## 5.2 Exploratory Insights
+
+Through the extensive cleaning noted above it was revealed wildfire outbreaks in the United States are predicated on the seasonality. With the summer months **(June - August)** having the highest total mean number of fire outbreaks per year on data from **1992-2015**.The spatial data revealed that many of these fires follow trends on population density and location as many fire outbreaks followed major U.S cities or the south to southwest location. A macro view of the spatial data by year revealed that there has been a general uptick in major wildfire outbreak throughout the years with notably outbreak years being **2000**, **2006**, and **2011**.
+
+## 5.3 Modeling Results
+
+**Final Results Table**
+
+| Model | Description | Test AUC Score | Performance vs. Random Chance |
+| :--- | :--- | :--- | :---|
+| **Baseline** | Logistic Regression | 0.74 | +24% |
+| **XGBoost** | Advanced Gradiant Boost | 0.83 | +33% |
+
+*Table 4; FInal Results AUC*
+
+For predictive modeling a baseline logistic regression model was compared to an advanced XGboost model. The XGboost achieved an outstanding **0.83 model AUC Score**. This represents an **83%** chance that the model will correctly rank a random positive value higher than a negative. This is a strict **33% increase** over a **0.50** "random guessing" metric. 
+
+This score was reached by using the **XGboost** model which is a special type of tree classification system that efficiently manages computer memory for smart path finding. Essentially by predicting on the metric of **latitude, longitude, and month,** the XGboost model is able to systematically account for **any interactions and fix any class imbalance errors** *(1380 correct flames on nearly 980,000 potential targets)* by forming branch paths that learn off of each other sequentially. Unlike the traditional Random Trees model it circumvent the massive ram needed to account for nearly a million possible entries by mathematically sourcing the best. This surpassed the **Model AUC** of **0.74** from the base model cementing the XGboost model as the best for predicting future outbreaks. 
+
+Finally the variable importance plot revealed that the strongest predictor was longitude with latitude following closely behind. This confirmed that while the seasonal data was important to predicting the mode, the spatial data had the strongest effect in determining if a fire outbreak would occur at any given point.
+
+## 5.4 Final Summary
+
+* **Objective**: Filtered through 100,000 US Wildfire reports to predict the spatial and temporal impacts on the occurrence of notable fires
+
+* ** Data Processing**: Handled extreme class imbalance and removed 29 variables to prevent data leaked and multicolinearity; keeping Latitude, Longitude, and Discovery Month
+
+* **Exploratory Data Analysis**: EDA Revealed strong seasonal clustering from June to August and spatial cluster densities of wildfires in the south and southwest United States
+
+* **Modeling**: Implemented an advanced XGboost model to compare to the baseline logistic regression model with data split 80/20 from 1992 - 2011 for train and 2011-2015 for test.
+
+* **Model Results**: An advanced XGboost model significantly outperformed the baseline Logistic Regression (Test AUC 0.83 vs 0.74), utilizing optimized decision trees to navigate class imbalance
